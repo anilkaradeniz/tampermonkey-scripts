@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         NitroClash — Advanced Train Mode
 // @namespace    nc-train-advanced
-// @version      0.3.0
-// @description  Hotkeys for the client-side train sandbox: place the ball, aim + set launch speed, replay the shot, place the headless opponent, mirror the setup across the field center (M), update parameters — speed/angle randomization + launch delay (G). Collapsible hotkey overlay.
+// @version      0.4.0
+// @description  Hotkeys for the client-side train sandbox: place the ball, aim + set launch speed, replay the shot, place the headless opponent, mirror the setup across the field center (M), update parameters — speed/angle randomization, randomized launch-delay window, shot timer (G). Collapsible hotkey overlay. Goals past the goal lines trigger the game's native goal explosion with a physical pushback (ball removed until the next E; no reset, the sandbox idles). The shot timer pops the ball where it is after the launch: fragments burst and it explodes at 1/3 strength.
 // @author       parasetanol
 // @match        *://nitroclash.io/*
 // @match        *://www.nitroclash.io/*
@@ -18,7 +18,14 @@
   // ===================== TUNABLES — EDIT HERE =====================
   const SPEED_DIVISOR = 0.4; // launch speed = distance(ballPos, mouse) / this
   const FIELD_CENTER_X = 50; // field spans X=0..100 (goals); M mirrors the setup across this vertical line
-  let launchDelayMs = 1000; // when a player launch (T) is armed, delay ALL launches on E (ms); part of a shared code
+  // When a player launch (T) is armed, ALL launches on E are delayed by a
+  // uniform random draw from [min, max] ms, re-rolled every E. Equal min/max =
+  // a fixed delay. Both are part of a shared code.
+  let launchDelayMinMs = 1000;
+  let launchDelayMaxMs = 1000;
+  // Shot timer: ms from the moment the launch fires until the ball pops (0 =
+  // off). Also part of a shared code.
+  let shotTimerMs = 0;
   const PLAYER_BRAKE_STRENGTH = 0.005; // game's brake counter-impulse factor (×1.5 in boosted modes); stationary opponents hold brake with this
   const GHOST_BALL_COLOR = 0x33ccff;
   const PLAYER_GHOST_COLOR = 0x66ff66;
@@ -30,6 +37,28 @@
   const LINE_W = 0.2; // world-unit line width for arrows
   const ARROW_HEAD_LEN = 0.9; // world units
   const OVERLAY_START_COLLAPSED = false;
+  // Goal detection: the ball counts as in-goal past these X thresholds. The
+  // game's native goal explosion plays and the ball is removed (sprite hidden,
+  // body deactivated) — no kickoff/reset, the sandbox idles. E brings the ball
+  // back (at the armed position, else at field center).
+  const GOAL_LINE_RIGHT_X = 91.3; // red goal (right side): goal when ball_x >= this
+  const GOAL_LINE_LEFT_X = 8.7; // blue goal (left side): goal when ball_x <= this
+  const FIELD_CENTER_Y = 28.125; // field vertical center (world is 100×56.25)
+  // Goal explosion pushback: radial impulse on every dynamic body, falling off
+  // linearly from FORCE at the explosion center to 0 at RADIUS. Player mass is
+  // ≈ 0.077 (density 0.05, r 0.7), so Δv at the center ≈ FORCE / 0.077 u/s.
+  const GOAL_EXPLOSION_FORCE = 2;
+  const GOAL_EXPLOSION_RADIUS = 16; // world units
+  // Shot-timer pop: same fragment burst + ball removal as a goal, but the
+  // impulse uses the goal constants scaled by this. No camera shake and no
+  // goal flash — a pop is not a goal and can happen anywhere on the field.
+  const POP_EXPLOSION_SCALE = 1 / 3;
+  // Where an out-of-play ball is parked (goal or shot-timer pop). The game
+  // copies the body position onto the ball sprite on every render frame, even
+  // for an inactive body, so parking the body off-field takes the sprite with
+  // it — no sprite lookup needed. E brings the ball back.
+  const BALL_PARK_X = -1000;
+  const BALL_PARK_Y = -1000;
   // ================================================================
 
   const LOG = "[NC-Train]";
@@ -88,6 +117,8 @@
   let spawnedOpponents = [];
   // Pending delayed ball-launch timer id
   let ballLaunchTimer = null;
+  // Pending shot-timer id: pops the ball shotTimerMs after the launch fired
+  let shotPopTimer = null;
   // While true, the local player is pinned still (during the pre-launch delay)
   let launchPending = false;
   const OPP_REMOVE_RADIUS_FACTOR = 1.2; // click within this * playerRadius removes a marker
@@ -115,6 +146,7 @@
         taggedWorld = null; // force re-tag against the new world
         // Old spawned bodies/sprites belonged to the previous world/stage.
         spawnedOpponents = [];
+        resetGoalState();
         log("captured planck World");
       }
       // Pin the local player still during the R flow. Runs after the game has
@@ -144,7 +176,9 @@
         brake.mul(PLAYER_BRAKE_STRENGTH).mul(-1);
         o.body.applyLinearImpulse(brake, o.body.getPosition(), true);
       }
-      return origStep.apply(this, args);
+      const stepResult = origStep.apply(this, args);
+      checkGoal();
+      return stepResult;
     };
     planckHooked = true;
     log("planck hooked");
@@ -178,7 +212,14 @@
           gameWorldContainer = null;
           log("captured PIXI stage");
         }
-        return origRender.call(this, stage, ...args);
+        // Goal screen shake, same curve as the game's: 30·cos(4·2π·t)·(1−t)
+        // pixels on the camera's x for 1s. The game re-sets the camera
+        // transform before every draw, so offset here and restore after.
+        const shake = goalShakeOffset();
+        if (shake && stage === pixiStage) stage.position.x += shake;
+        const out = origRender.call(this, stage, ...args);
+        if (shake && stage === pixiStage) stage.position.x -= shake;
+        return out;
       };
     }
     pixiHooked = true;
@@ -221,12 +262,16 @@
   // (same source nc-skinner.user.js swaps). "player-R" is the red opponent;
   // reading it directly avoids hunting the PIXI tree and inherits any active
   // skin for free.
-  function getOpponentTexture() {
+  function getSheetTexture(name) {
     if (typeof PIXI === "undefined" || !PIXI.loader || !PIXI.loader.resources)
       return null;
     const sheet = PIXI.loader.resources["img/spritesheet4.json"];
-    const tex = sheet && sheet.textures && sheet.textures["player-R"];
+    const tex = sheet && sheet.textures && sheet.textures[name];
     return tex && tex.valid ? tex : null;
+  }
+
+  function getOpponentTexture() {
+    return getSheetTexture("player-R");
   }
 
   function destroySpawnedOpponents() {
@@ -391,6 +436,284 @@
 
   function trainerActive() {
     return !!(planckWorld && ballBody && latchedTrain);
+  }
+
+  // ============================================================
+  // Goal detection + native goal explosion + shot-timer pop
+  // ============================================================
+  // Copies the game's goal-scored handler physics/visuals (its Wn function):
+  // 20 "ball-part" fragments burst from the ball, the ball is taken out of play
+  // (body deactivated and parked off-field, which takes its sprite along), the
+  // scored-on goal's flash sprite flickers after 1s, the camera shakes, and a
+  // radial impulse shoves nearby bodies. No score/banner/reset — the sandbox
+  // idles with the ball gone until E brings it back. popBall() (shot timer)
+  // reuses the fragment burst, the ball removal and this "ball is gone" state,
+  // with a weaker explosion.
+  let goalActive = false; // ball is out of play (goal or shot-timer pop)
+  let goalParticles = [];
+  let goalPartTimer = null; // fragment animation interval
+  let goalFlashDelay = null; // 1s timeout before the flash flicker
+  let goalFlashTimer = null; // flicker interval
+  let goalFlashPair = null; // {left, right} goal-flash sprites
+  let goalShakeStart = 0; // performance.now() at trigger; 0 = no shake
+
+  // Runs after every physics step (from the step hook).
+  function checkGoal() {
+    if (goalActive || !trainerActive()) return;
+    const x = ballBody.getPosition().x;
+    if (x >= GOAL_LINE_RIGHT_X) triggerGoalExplosion("right");
+    else if (x <= GOAL_LINE_LEFT_X) triggerGoalExplosion("left");
+  }
+
+  // Physical explosion at (x,y): every active dynamic body within `radius`
+  // gets an impulse directed away from the center, `force` strong at the
+  // center and falling off linearly to 0 at the edge.
+  function explode(x, y, force, radius) {
+    if (!planckWorld) return;
+    const P = window.planck;
+    for (let b = planckWorld.getBodyList(); b; b = b.getNext()) {
+      if (!b.isDynamic()) continue;
+      if (b.isActive && !b.isActive()) continue;
+      const p = b.getPosition();
+      let dx = p.x - x;
+      let dy = p.y - y;
+      const d = Math.hypot(dx, dy);
+      if (d >= radius) continue;
+      if (d < 1e-6) {
+        dx = 1;
+        dy = 0;
+      } else {
+        dx /= d;
+        dy /= d;
+      }
+      const mag = force * (1 - d / radius);
+      b.applyLinearImpulse(P.Vec2(dx * mag, dy * mag), p, true);
+    }
+  }
+
+  function triggerGoalExplosion(side) {
+    clearShotPopTimer(); // the ball is leaving play; nothing left to pop
+    goalActive = true;
+    goalShakeStart = performance.now();
+    // getPosition() hands back the body's live transform vector, so snapshot
+    // the scoring spot before removeBallFromPlay() parks the body off-field.
+    const bp = ballBody.getPosition();
+    const px = bp.x;
+    const py = bp.y;
+
+    burstBallFragments(px, py);
+
+    // Remove the ball: deactivate its body and park it off-field. The rest of
+    // the world keeps simulating.
+    removeBallFromPlay();
+
+    // Physical pushback. The ball is already out of the simulation, so only
+    // players and spawned opponents get shoved.
+    explode(px, py, GOAL_EXPLOSION_FORCE, GOAL_EXPLOSION_RADIUS);
+
+    // After 1s, flicker the scored-on goal's flash sprite for 1s (visibility
+    // toggled every 4th 60Hz tick, like the game).
+    goalFlashPair = findGoalFlashSprites();
+    if (goalFlashPair) {
+      const flash = side === "right" ? goalFlashPair.right : goalFlashPair.left;
+      goalFlashDelay = setTimeout(() => {
+        goalFlashDelay = null;
+        const f0 = performance.now();
+        let n = 0;
+        goalFlashTimer = setInterval(() => {
+          if (performance.now() - f0 > 1000) {
+            clearInterval(goalFlashTimer);
+            goalFlashTimer = null;
+            if (goalFlashPair) {
+              goalFlashPair.left.visible = false;
+              goalFlashPair.right.visible = false;
+            }
+          } else if (++n % 4 === 0) {
+            flash.visible = !flash.visible;
+          }
+        }, 1000 / 60);
+      }, 1000);
+    }
+
+    setStatus("GOAL (" + side + ") — press E to bring the ball back");
+    log("goal", side, "ball at", px.toFixed(2), py.toFixed(2));
+  }
+
+  // Shot timer expiry: the ball pops where it stands. Same fragment burst and
+  // removal as a goal, with the explosion scaled by POP_EXPLOSION_SCALE — no
+  // shake, no goal flash. Reuses the goal's "ball is gone" latch so E brings
+  // the ball back exactly the same way.
+  function popBall() {
+    shotPopTimer = null;
+    if (goalActive || !trainerActive()) return;
+    if (ballBody.isActive && !ballBody.isActive()) return;
+    // Snapshot before parking — getPosition() is the body's live vector.
+    const bp = ballBody.getPosition();
+    const px = bp.x;
+    const py = bp.y;
+
+    burstBallFragments(px, py);
+    removeBallFromPlay();
+    explode(
+      px,
+      py,
+      GOAL_EXPLOSION_FORCE * POP_EXPLOSION_SCALE,
+      GOAL_EXPLOSION_RADIUS * POP_EXPLOSION_SCALE,
+    );
+    goalActive = true;
+
+    setStatus("Ball popped (shot timer) — press E to bring it back");
+    log("shot timer pop at", px.toFixed(2), py.toFixed(2));
+  }
+
+  function clearShotPopTimer() {
+    if (shotPopTimer) {
+      clearTimeout(shotPopTimer);
+      shotPopTimer = null;
+    }
+  }
+
+  // Take the ball out of play: stop it, deactivate the body, then park it far
+  // off-field. Deactivating alone leaves the sprite sitting where the ball died
+  // (the game keeps copying the body position onto it every render frame), so
+  // the park is what actually gets it off screen. The next E reactivates the
+  // body via restoreBallAfterGoal() and playShot() gives it a real position.
+  function removeBallFromPlay() {
+    if (!ballBody) return;
+    const P = window.planck;
+    ballBody.setLinearVelocity(P.Vec2(0, 0));
+    ballBody.setAngularVelocity(0);
+    ballBody.setActive(false);
+    ballBody.setTransform(
+      P.Vec2(BALL_PARK_X, BALL_PARK_Y),
+      ballBody.getAngle(),
+    );
+  }
+
+  // Fragment burst at (px, py): positions/sizes/velocities match the game —
+  // spawn within ±half ball radius, drift at 0–5 u/s, spin up to π rad/s, fade
+  // over 1s. Any burst still running is dropped first (one burst at a time).
+  function burstBallFragments(px, py) {
+    if (goalPartTimer) {
+      clearInterval(goalPartTimer);
+      goalPartTimer = null;
+      removeGoalParticles();
+    }
+    const layer = findGameWorldContainer();
+    const partTex = getSheetTexture("ball-part");
+    if (layer && partTex) {
+      for (let i = 0; i < 20; i++) {
+        const s = new PIXI.Sprite(partTex);
+        s.x = px + (Math.random() - 0.5) * ballRadius;
+        s.y = py + (Math.random() - 0.5) * ballRadius;
+        s.originX = s.x;
+        s.originY = s.y;
+        s.width = 1.5 * 0.233 * ballRadius * 2 * 1.1;
+        s.height = (48 / 36) * 0.233 * ballRadius * 2 * 1.1;
+        s.anchor.set(0.5);
+        s.rotation = Math.random() * Math.PI * 2;
+        s.originRotation = s.rotation;
+        s.rotationSpeed = Math.random() * Math.PI;
+        const ang = Math.random() * Math.PI * 2;
+        const speed = 5 * Math.random();
+        s.directionX = Math.cos(ang) * speed;
+        s.directionY = Math.sin(ang) * speed;
+        layer.addChild(s);
+        goalParticles.push(s);
+      }
+      const t0 = performance.now();
+      goalPartTimer = setInterval(() => {
+        const e = performance.now() - t0;
+        if (e > 1000) {
+          clearInterval(goalPartTimer);
+          goalPartTimer = null;
+          removeGoalParticles();
+        } else {
+          for (const s of goalParticles) {
+            s.x = s.originX + (s.directionX * e) / 1000;
+            s.y = s.originY + (s.directionY * e) / 1000;
+            s.rotation = s.originRotation + (s.rotationSpeed * e) / 1000;
+            s.alpha = 1 - e / 1000;
+          }
+        }
+      }, 1000 / 60);
+    }
+  }
+
+  // Damped 4Hz cosine, 30px amplitude, 1s — the game's goal shake curve.
+  // Consumed by the render hook.
+  function goalShakeOffset() {
+    if (!goalShakeStart) return 0;
+    const t = (performance.now() - goalShakeStart) / 1000;
+    if (t > 1) {
+      goalShakeStart = 0;
+      return 0;
+    }
+    return 30 * Math.cos(t * Math.PI * 2 * 4) * (1 - t);
+  }
+
+  // The game creates one "goal-flash" sprite per goal mouth at init (hidden);
+  // find both anywhere in the stage and split left/right by x.
+  function findGoalFlashSprites() {
+    const tex = getSheetTexture("goal-flash");
+    if (!tex || !pixiStage) return null;
+    const found = [];
+    const queue = [pixiStage];
+    while (queue.length) {
+      const node = queue.shift();
+      if (node.texture === tex) found.push(node);
+      if (node.children) for (const c of node.children) queue.push(c);
+    }
+    if (found.length < 2) return null;
+    found.sort((a, b) => a.x - b.x);
+    return { left: found[0], right: found[found.length - 1] };
+  }
+
+  function removeGoalParticles() {
+    for (const s of goalParticles) {
+      if (s.parent) s.parent.removeChild(s);
+    }
+    goalParticles = [];
+  }
+
+  // Stop every running goal effect; leaves the ball alone.
+  function cancelGoalFx() {
+    if (goalPartTimer) {
+      clearInterval(goalPartTimer);
+      goalPartTimer = null;
+    }
+    if (goalFlashDelay) {
+      clearTimeout(goalFlashDelay);
+      goalFlashDelay = null;
+    }
+    if (goalFlashTimer) {
+      clearInterval(goalFlashTimer);
+      goalFlashTimer = null;
+    }
+    if (goalFlashPair) {
+      goalFlashPair.left.visible = false;
+      goalFlashPair.right.visible = false;
+      goalFlashPair = null;
+    }
+    removeGoalParticles();
+    goalShakeStart = 0;
+  }
+
+  // E with an armed ball calls this before re-placing the ball; a shot-timer
+  // pop parks the ball the same way, so it restores the same way. The ball is
+  // still at the park spot on return — the caller must give it a position.
+  function restoreBallAfterGoal() {
+    cancelGoalFx();
+    if (ballBody) ballBody.setActive(true);
+    goalActive = false;
+  }
+
+  // World swap mid-goal: old bodies/sprites are gone, just drop the state. A
+  // pending pop would fire at a stale ball, so drop that too.
+  function resetGoalState() {
+    clearShotPopTimer();
+    cancelGoalFx();
+    goalActive = false;
   }
 
   // ============================================================
@@ -636,6 +959,8 @@
     if (!planckWorld) return;
     const P = window.planck;
 
+    setAttemptCount(attemptCount + 1);
+
     // Opponents: rebuild from markers (count resets every E). Every marker gets
     // a synthetic body so all opponents share identical physics; the native
     // opponent (fe[1]) stays parked and unused.
@@ -646,6 +971,22 @@
     // Launched opponents fire with the ball: on the delayed tick if a player
     // launch is armed, otherwise immediately (the delay is the player's alone).
     const launchedOpps = spawnedOpponents.filter((o) => o.launchVel);
+
+    // A goal leaves the ball hidden + deactivated; E always brings it back.
+    // An armed ball is re-placed below; without one the ball returns to field
+    // center so it doesn't reappear in-goal and immediately re-trigger.
+    if (goalActive) {
+      restoreBallAfterGoal();
+      if (!armedShot && ballBody) {
+        ballBody.setTransform(
+          P.Vec2(FIELD_CENTER_X, FIELD_CENTER_Y),
+          ballBody.getAngle(),
+        );
+        ballBody.setLinearVelocity(P.Vec2(0, 0));
+        ballBody.setAngularVelocity(0);
+        ballBody.setAwake(true);
+      }
+    }
 
     // Positions reset now (t=0), velocities zeroed so bodies sit still.
     if (playerShot && localPlayerBody) {
@@ -668,12 +1009,13 @@
     }
 
     // Apply launch velocities. When a player launch is armed, ALL launches
-    // (player, ball, opponents) are delayed by launchDelayMs; otherwise
-    // everything launches immediately.
+    // (player, ball, opponents) are delayed by a fresh draw from the
+    // [min, max] delay window; otherwise everything launches immediately.
     if (ballLaunchTimer) {
       clearTimeout(ballLaunchTimer);
       ballLaunchTimer = null;
     }
+    clearShotPopTimer(); // a re-played E restarts the shot timer from scratch
     const pShot = playerShot;
     const bShot = armedShot;
     const launch = () => {
@@ -697,13 +1039,31 @@
         o.body.setAngularVelocity(0);
         o.body.setAwake(true);
       }
+      // The shot timer counts from the launch itself, not from the E press, so
+      // the pre-launch delay never eats into it.
+      if (shotTimerMs > 0) shotPopTimer = setTimeout(popBall, shotTimerMs);
     };
     if (pShot) {
       launchPending = true; // freeze player + launched opponents during the delay
-      ballLaunchTimer = setTimeout(launch, launchDelayMs);
+      ballLaunchTimer = setTimeout(launch, randomLaunchDelayMs());
     } else {
       launch(); // no player armed: ball + any launched opponents fire immediately
     }
+  }
+
+  // Uniform draw from the launch-delay window, re-rolled on every E. Order
+  // agnostic, so a min above the max still gives that window.
+  function randomLaunchDelayMs() {
+    const lo = Math.min(launchDelayMinMs, launchDelayMaxMs);
+    const hi = Math.max(launchDelayMinMs, launchDelayMaxMs);
+    return lo + Math.random() * (hi - lo);
+  }
+
+  // "1000" for a fixed delay, "800–1200" for a range — status-line text.
+  function launchDelayWindowText() {
+    const lo = Math.min(launchDelayMinMs, launchDelayMaxMs);
+    const hi = Math.max(launchDelayMinMs, launchDelayMaxMs);
+    return lo === hi ? String(lo) : lo + "–" + hi;
   }
 
   // Mirror the whole armed setup across the field's vertical center line
@@ -744,20 +1104,24 @@
   // ============================================================
   // Shareable setup codec (binary pack -> base64 ASCII)
   // ============================================================
-  // Layout (little-endian): [0]=version, [1]=flags, then 9 float32
-  // (armed{ballx,bally,velx,vely}, player{x,y,velx,vely}, delayMs), then
-  // 1 byte oppCount, then per marker: 1 flag byte (bit0=launched), 2 float32
-  // (x,y), and — only when launched — 2 more float32 (velx,vely).
-  // flags bit0=armedShot present, bit1=playerShot.
+  // Layout (little-endian): [0]=version, [1]=flags, then 11 float32
+  // (armed{ballx,bally,velx,vely}, player{x,y,velx,vely}, delayMinMs,
+  // delayMaxMs, shotTimerMs), then 1 byte oppCount, then per marker: 1 flag
+  // byte (bit0=launched), 2 float32 (x,y), and — only when launched — 2 more
+  // float32 (velx,vely). flags bit0=armedShot present, bit1=playerShot.
   //
-  // v2 (legacy, still decoded): same head, then oppCount*2 float32 (x,y) with
-  // every marker stationary. v1 (legacy): [0]=1, [1]=flags(bit2=single
-  // opponent), then 11 float32 — armed{4}, player{4}, opponent{x,y}, delayMs
-  // LAST. 46 bytes; the single opponent (bit2) maps to marker 0. decodeSetup
-  // normalizes all versions to { flags, f[0..8]=shots+delay, markers[] } where
-  // each marker is {x,y} or {x,y,vel:{x,y}}.
-  const CODE_VERSION = 3;
-  const CODE_HEAD_BYTES = 2 + 9 * 4; // 38
+  // v3 (legacy, still decoded): same but a 9-float head with one delayMs and
+  // the same per-marker format. v2 (legacy): the 9-float head, then
+  // oppCount*2 float32 (x,y) with every marker stationary. v1 (legacy):
+  // [0]=1, [1]=flags(bit2=single opponent), then 11 float32 — armed{4},
+  // player{4}, opponent{x,y}, delayMs LAST. 46 bytes; the single opponent
+  // (bit2) maps to marker 0. decodeSetup normalizes all versions to
+  // { flags, f[0..10]=shots+delay window+shot timer, markers[] } where each
+  // marker is {x,y} or {x,y,vel:{x,y}}; pre-v4 codes get min=max=delayMs and
+  // a shot timer of 0.
+  const CODE_VERSION = 4;
+  const CODE_HEAD_BYTES = 2 + 11 * 4; // 46 — v4
+  const CODE_V3_HEAD_BYTES = 2 + 9 * 4; // 38 — v2/v3
   const CODE_V1_BYTES = 2 + 11 * 4; // 46
 
   function aimToFrom(pos, vel) {
@@ -790,7 +1154,9 @@
       playerShot ? playerShot.ballPos.y : 0,
       playerShot ? playerShot.vel.x : 0,
       playerShot ? playerShot.vel.y : 0,
-      launchDelayMs,
+      launchDelayMinMs,
+      launchDelayMaxMs,
+      shotTimerMs,
     ];
     for (let i = 0; i < head.length; i++)
       dv.setFloat32(2 + i * 4, head[i], true);
@@ -830,7 +1196,8 @@
       if (bin.length !== CODE_V1_BYTES) throw new Error("bad length");
       const f = [];
       for (let i = 0; i < 8; i++) f.push(dv.getFloat32(2 + i * 4, true));
-      f.push(dv.getFloat32(2 + 10 * 4, true)); // delayMs -> normalized f[8]
+      const delay = dv.getFloat32(2 + 10 * 4, true);
+      f.push(delay, delay, 0); // delayMs -> min = max = f[8] = f[9]; timer off
       const markers =
         flags & 4
           ? [
@@ -843,18 +1210,22 @@
       return { flags, f, markers };
     }
 
-    if (version !== 2 && version !== 3) throw new Error("bad version");
-    if (bin.length < CODE_HEAD_BYTES + 1) throw new Error("bad length");
+    if (version < 2 || version > 4) throw new Error("bad version");
+    // v4 carries an 11-float head (delay window + shot timer); v2/v3 carry 9
+    // (a single delay), normalized below.
+    const headBytes = version === 4 ? CODE_HEAD_BYTES : CODE_V3_HEAD_BYTES;
+    const headFloats = version === 4 ? 11 : 9;
+    if (bin.length < headBytes + 1) throw new Error("bad length");
     const f = [];
-    for (let i = 0; i < 9; i++) f.push(dv.getFloat32(2 + i * 4, true));
-    const n = dv.getUint8(CODE_HEAD_BYTES);
+    for (let i = 0; i < headFloats; i++) f.push(dv.getFloat32(2 + i * 4, true));
+    if (version !== 4) f.push(f[8], 0); // min = max = delayMs; timer off
+    const n = dv.getUint8(headBytes);
     const markers = [];
-    let off = CODE_HEAD_BYTES + 1;
+    let off = headBytes + 1;
 
     // v2: oppCount fixed-size stationary markers (x,y) only.
     if (version === 2) {
-      if (bin.length !== CODE_HEAD_BYTES + 1 + n * 8)
-        throw new Error("bad length");
+      if (bin.length !== headBytes + 1 + n * 8) throw new Error("bad length");
       for (let i = 0; i < n; i++) {
         markers.push({
           x: dv.getFloat32(off, true),
@@ -865,7 +1236,8 @@
       return { flags, f, markers };
     }
 
-    // v3: per marker a flag byte (bit0=launched) + x,y, plus velx,vely when set.
+    // v3/v4: per marker a flag byte (bit0=launched) + x,y, plus velx,vely when
+    // set.
     for (let i = 0; i < n; i++) {
       if (off + 9 > bin.length) throw new Error("bad length");
       const launched = dv.getUint8(off) === 1;
@@ -901,7 +1273,10 @@
       const vel = { x: f[6], y: f[7] };
       playerShot = { ballPos: pos, vel, aimTo: aimToFrom(pos, vel) };
     } else playerShot = null;
-    launchDelayMs = f[8];
+    launchDelayMinMs = f[8];
+    launchDelayMaxMs = f[9];
+    shotTimerMs = f[10];
+    clearShotPopTimer(); // the pasted timer applies from the next E, not now
     destroySpawnedOpponents(); // markers changed; existing spawns are stale
     oppMarkers = markers.map((m) =>
       m.vel
@@ -965,7 +1340,7 @@
         "Player armed (speed " +
           aim.speed.toFixed(2) +
           ") — E plays; all launches delayed " +
-          launchDelayMs +
+          launchDelayWindowText() +
           "ms",
       );
     } else if (state === State.PLACING_OPP) {
@@ -1252,11 +1627,11 @@
     ["R", "Place ball (again to cancel)"],
     ["T", "Place player (again to cancel)"],
     ["F", "Place opponents (⇧-click = launched, click to remove)"],
-    ["E", "Play (spawns opponents; ball delayed if player armed)"],
+    ["E", "Play (spawns opponents; restores an exploded ball)"],
     ["M", "Mirror setup across field center (again to reset)"],
     ["⇧R/T/F", "Remove ball / player / all opponents"],
     ["C / V", "Copy / paste setup code"],
-    ["G", "Update parameters (variance, launch delay)"],
+    ["G", "Update parameters (variance, launch delay, shot timer)"],
     ["Q", "Toggle this list"],
     ["ESC", "Cancel placement"],
   ];
@@ -1324,9 +1699,102 @@
   }
 
   // ============================================================
+  // Attempt counter
+  // ============================================================
+  // Counts E presses since the setup last changed. Any edit resets it to 0:
+  // everything the shareable code carries (ball/player launches, opponent
+  // markers, delay window, shot timer) plus the G panel's variance fields,
+  // which live outside the code. Detected by polling a fingerprint each tick
+  // instead of hooking every mutation site, so no edit path can skip the
+  // reset. Goals and shot-timer pops leave the setup untouched, so they don't
+  // reset. Its own box, not part of the overlay — Q hides the hotkey list but
+  // the count stays up.
+  let attemptCount = 0;
+  let attemptEl = null;
+  let attemptValEl = null;
+  let lastSetupKey = null;
+
+  function shotKey(s) {
+    return s ? [s.ballPos.x, s.ballPos.y, s.vel.x, s.vel.y].join(",") : "-";
+  }
+
+  // The fields encodeSetup packs, plus the four G variance params.
+  function setupKey() {
+    return [
+      shotKey(armedShot),
+      shotKey(playerShot),
+      launchDelayMinMs,
+      launchDelayMaxMs,
+      shotTimerMs,
+      oppMarkers
+        .map((m) =>
+          (m.vel ? [m.x, m.y, m.vel.x, m.vel.y] : [m.x, m.y]).join(","),
+        )
+        .join(";"),
+      ballSpeedVarKmh,
+      ballAngleVarDeg,
+      playerSpeedVarKmh,
+      playerAngleVarDeg,
+    ].join("|");
+  }
+
+  function buildAttemptCounter() {
+    if (attemptEl) return;
+    attemptEl = document.createElement("div");
+    attemptEl.style.cssText = [
+      "position:fixed",
+      "left:12px",
+      "top:12px",
+      "z-index:2147483647",
+      "font-family:monospace",
+      "font-size:12px",
+      "color:#fff",
+      "background:rgba(0,0,0,0.65)",
+      "border:1px solid rgba(255,255,255,0.25)",
+      "border-radius:6px",
+      "padding:6px 10px",
+      "pointer-events:none",
+      "user-select:none",
+      "display:none",
+    ].join(";");
+
+    const lbl = document.createElement("span");
+    lbl.textContent = "ATTEMPTS";
+    lbl.style.cssText = "font-weight:bold;opacity:0.85;margin-right:8px";
+
+    attemptValEl = document.createElement("span");
+    attemptValEl.textContent = String(attemptCount);
+    attemptValEl.style.cssText =
+      "font-size:16px;font-weight:bold;color:#ffcc00;vertical-align:middle";
+
+    attemptEl.appendChild(lbl);
+    attemptEl.appendChild(attemptValEl);
+    (document.body || document.documentElement).appendChild(attemptEl);
+  }
+
+  function setAttemptCount(n) {
+    attemptCount = n;
+    if (attemptValEl) attemptValEl.textContent = String(n);
+  }
+
+  // Driven each tick: reset on any setup edit, then show/hide with train mode.
+  function updateAttemptCounter() {
+    const key = setupKey();
+    if (key !== lastSetupKey) {
+      lastSetupKey = key;
+      setAttemptCount(0);
+    }
+    if (attemptEl)
+      attemptEl.style.display = domTrainSelected() ? "block" : "none";
+  }
+
+  // ============================================================
   // Update parameters panel (G): shot randomization + launch delay
   // ============================================================
   let settingsEl = null;
+  // Built rows: [{ field, slider, box }] — kept so a pasted setup code can push
+  // its values back into the inputs.
+  const settingsRows = [];
 
   // Each spec: label, current getter, setter, slider max (clamps slider only —
   // the numeric box is uncapped), slider step.
@@ -1360,12 +1828,27 @@
       step: 1,
     },
     {
-      // Stored internally as ms (launchDelayMs); edited here in seconds.
-      label: "Launch delay (s)",
-      get: () => launchDelayMs / 1000,
-      set: (v) => (launchDelayMs = v * 1000),
-      max: 3,
-      step: 0.25,
+      // Every E draws a fresh delay from [min, max]. Equal values = fixed.
+      label: "Launch delay min (ms)",
+      get: () => launchDelayMinMs,
+      set: (v) => (launchDelayMinMs = v),
+      max: 5000,
+      step: 50,
+    },
+    {
+      label: "Launch delay max (ms)",
+      get: () => launchDelayMaxMs,
+      set: (v) => (launchDelayMaxMs = v),
+      max: 5000,
+      step: 50,
+    },
+    {
+      // Counts from the launch, not the E press. 0 = never pops.
+      label: "Shot timer (ms, 0=off)",
+      get: () => shotTimerMs,
+      set: (v) => (shotTimerMs = v),
+      max: 10000,
+      step: 50,
     },
   ];
 
@@ -1401,7 +1884,7 @@
 
       const lbl = document.createElement("span");
       lbl.textContent = field.label;
-      lbl.style.cssText = "min-width:150px";
+      lbl.style.cssText = "min-width:170px";
 
       const slider = document.createElement("input");
       slider.type = "range";
@@ -1417,7 +1900,7 @@
       box.step = String(field.step);
       box.value = String(field.get());
       box.style.cssText =
-        "width:56px;background:#111;color:#fff;border:1px solid rgba(255,255,255,0.3);border-radius:3px;padding:1px 3px;font-family:monospace";
+        "width:66px;background:#111;color:#fff;border:1px solid rgba(255,255,255,0.3);border-radius:3px;padding:1px 3px;font-family:monospace";
 
       // Two-way bind: slider drag -> box + state; box input -> slider + state.
       slider.addEventListener("input", () => {
@@ -1435,9 +1918,20 @@
       row.appendChild(slider);
       row.appendChild(box);
       settingsEl.appendChild(row);
+      settingsRows.push({ field, slider, box });
     }
 
     (document.body || document.documentElement).appendChild(settingsEl);
+  }
+
+  // Pull every input back from state. The panel is built once, so a setup code
+  // pasted afterwards (V) would otherwise leave stale delay/timer values shown.
+  function syncSettingsInputs() {
+    for (const { field, slider, box } of settingsRows) {
+      const v = field.get();
+      slider.value = String(v);
+      box.value = String(v);
+    }
   }
 
   function openSettings() {
@@ -1446,6 +1940,7 @@
     placedPlayerPos = null;
     state = State.SETTINGS;
     buildSettings();
+    syncSettingsInputs();
     setStatus("Update parameters — G/ESC to close");
   }
   function closeSettings() {
@@ -1481,6 +1976,7 @@
     }
     updateOverlayVisibility();
     updateSettingsVisibility();
+    updateAttemptCounter();
     requestAnimationFrame(tick);
   }
 
@@ -1493,6 +1989,7 @@
       return;
     }
     buildOverlay();
+    buildAttemptCounter();
     updateOverlayVisibility();
   }
 
