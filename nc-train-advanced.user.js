@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         NitroClash — Advanced Train Mode
 // @namespace    nc-train-advanced
-// @version      0.4.0
-// @description  Hotkeys for the client-side train sandbox: place the ball, aim + set launch speed, replay the shot, place the headless opponent, mirror the setup across the field center (M), update parameters — speed/angle randomization, randomized launch-delay window, shot timer (G). Collapsible hotkey overlay. Goals past the goal lines trigger the game's native goal explosion with a physical pushback (ball removed until the next E; no reset, the sandbox idles). The shot timer pops the ball where it is after the launch: fragments burst and it explodes at 1/3 strength.
+// @version      0.4.1
+// @description  Hotkeys for the client-side train sandbox: place the ball, aim + set launch speed, replay the shot, place the headless opponent, mirror the setup across the field center (M), update parameters — speed/angle randomization, randomized launch-delay window, shot timer, goal explosion on/off (G). Collapsible hotkey overlay. Goals past the goal lines trigger the game's native goal explosion with a physical pushback (ball removed until the next E; no reset, the sandbox idles) — unless goal explosion is switched off, which lets the ball play on past the lines. The shot timer pops the ball where it is after the launch: fragments burst and it explodes at 1/3 strength.
 // @author       parasetanol
 // @match        *://nitroclash.io/*
 // @match        *://www.nitroclash.io/*
@@ -40,7 +40,8 @@
   // Goal detection: the ball counts as in-goal past these X thresholds. The
   // game's native goal explosion plays and the ball is removed (sprite hidden,
   // body deactivated) — no kickoff/reset, the sandbox idles. E brings the ball
-  // back (at the armed position, else at field center).
+  // back (at the armed position, else at field center). The G panel's goal
+  // explosion toggle gates all of it.
   const GOAL_LINE_RIGHT_X = 91.3; // red goal (right side): goal when ball_x >= this
   const GOAL_LINE_LEFT_X = 8.7; // blue goal (left side): goal when ball_x <= this
   const FIELD_CENTER_Y = 28.125; // field vertical center (world is 100×56.25)
@@ -87,6 +88,11 @@
   let playerSpeedVarKmh = 0;
   let playerAngleVarDeg = 0;
   const KMH_PER_WORLD_SPEED = 5; // 1 world-unit/sec ~= 5 km/h
+
+  // Goal explosion toggle (G menu). Off = the goal lines are ignored entirely:
+  // the ball plays on past them, nothing bursts and nothing leaves play. The
+  // shot-timer pop is independent and still fires.
+  let goalExplosionEnabled = true;
 
   let ballBody = null;
   let localPlayerBody = null;
@@ -457,8 +463,10 @@
   let goalFlashPair = null; // {left, right} goal-flash sprites
   let goalShakeStart = 0; // performance.now() at trigger; 0 = no shake
 
-  // Runs after every physics step (from the step hook).
+  // Runs after every physics step (from the step hook). With the G panel's goal
+  // explosion off, the goal lines don't exist as far as the sandbox cares.
   function checkGoal() {
+    if (!goalExplosionEnabled) return;
     if (goalActive || !trainerActive()) return;
     const x = ballBody.getPosition().x;
     if (x >= GOAL_LINE_RIGHT_X) triggerGoalExplosion("right");
@@ -1631,7 +1639,7 @@
     ["M", "Mirror setup across field center (again to reset)"],
     ["⇧R/T/F", "Remove ball / player / all opponents"],
     ["C / V", "Copy / paste setup code"],
-    ["G", "Update parameters (variance, launch delay, shot timer)"],
+    ["G", "Update parameters (variance, delay, shot timer, goal explosion)"],
     ["Q", "Toggle this list"],
     ["ESC", "Cancel placement"],
   ];
@@ -1703,8 +1711,8 @@
   // ============================================================
   // Counts E presses since the setup last changed. Any edit resets it to 0:
   // everything the shareable code carries (ball/player launches, opponent
-  // markers, delay window, shot timer) plus the G panel's variance fields,
-  // which live outside the code. Detected by polling a fingerprint each tick
+  // markers, delay window, shot timer) plus the G panel's variance fields and
+  // goal explosion toggle, which live outside the code. Detected by polling a fingerprint each tick
   // instead of hooking every mutation site, so no edit path can skip the
   // reset. Goals and shot-timer pops leave the setup untouched, so they don't
   // reset. Its own box, not part of the overlay — Q hides the hotkey list but
@@ -1718,7 +1726,8 @@
     return s ? [s.ballPos.x, s.ballPos.y, s.vel.x, s.vel.y].join(",") : "-";
   }
 
-  // The fields encodeSetup packs, plus the four G variance params.
+  // The fields encodeSetup packs, plus the G panel's own params (the four
+  // variance fields and the goal explosion toggle).
   function setupKey() {
     return [
       shotKey(armedShot),
@@ -1735,6 +1744,7 @@
       ballAngleVarDeg,
       playerSpeedVarKmh,
       playerAngleVarDeg,
+      goalExplosionEnabled,
     ].join("|");
   }
 
@@ -1789,15 +1799,18 @@
   }
 
   // ============================================================
-  // Update parameters panel (G): shot randomization + launch delay
+  // Update parameters panel (G): shot randomization, launch delay, goal
+  // explosion
   // ============================================================
   let settingsEl = null;
-  // Built rows: [{ field, slider, box }] — kept so a pasted setup code can push
-  // its values back into the inputs.
+  // Built rows: [{ field, slider, box }], or [{ field, checkbox }] for a bool
+  // field — kept so a pasted setup code can push its values back into the
+  // inputs.
   const settingsRows = [];
 
   // Each spec: label, current getter, setter, slider max (clamps slider only —
-  // the numeric box is uncapped), slider step.
+  // the numeric box is uncapped), slider step. bool:true renders a single
+  // checkbox instead and ignores max/step.
   const PARAM_FIELDS = [
     {
       label: "Ball speed ± (km/h)",
@@ -1850,6 +1863,13 @@
       max: 10000,
       step: 50,
     },
+    {
+      // Off = balls cross the goal lines and stay in play.
+      label: "Goal explosion",
+      bool: true,
+      get: () => goalExplosionEnabled,
+      set: (v) => (goalExplosionEnabled = v),
+    },
   ];
 
   function buildSettings() {
@@ -1885,6 +1905,19 @@
       const lbl = document.createElement("span");
       lbl.textContent = field.label;
       lbl.style.cssText = "min-width:170px";
+
+      if (field.bool) {
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = !!field.get();
+        checkbox.style.cssText = "margin:0;cursor:pointer";
+        checkbox.addEventListener("change", () => field.set(checkbox.checked));
+        row.appendChild(lbl);
+        row.appendChild(checkbox);
+        settingsEl.appendChild(row);
+        settingsRows.push({ field, checkbox });
+        continue;
+      }
 
       const slider = document.createElement("input");
       slider.type = "range";
@@ -1927,8 +1960,12 @@
   // Pull every input back from state. The panel is built once, so a setup code
   // pasted afterwards (V) would otherwise leave stale delay/timer values shown.
   function syncSettingsInputs() {
-    for (const { field, slider, box } of settingsRows) {
+    for (const { field, slider, box, checkbox } of settingsRows) {
       const v = field.get();
+      if (checkbox) {
+        checkbox.checked = !!v;
+        continue;
+      }
       slider.value = String(v);
       box.value = String(v);
     }
