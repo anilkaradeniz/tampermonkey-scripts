@@ -36,6 +36,12 @@
   const ARMED_ARROW_COLOR = 0xffcc00;
   const LINE_W = 0.2; // world-unit line width for arrows
   const ARROW_HEAD_LEN = 0.9; // world units
+  // Variance cone: drawn thinner and dimmer than its aim arrow so the arrow
+  // stays the primary mark. Arcs are polylines subdivided to at most this much
+  // sweep per segment, so a wide cone stays as smooth as a narrow one.
+  const CONE_WIDTH_SCALE = 0.6;
+  const CONE_ALPHA_SCALE = 0.55;
+  const CONE_ARC_STEP = 6 * (Math.PI / 180);
   const OVERLAY_START_COLLAPSED = false;
   // Goal detection: the ball counts as in-goal past these X thresholds. The
   // game's native goal explosion plays and the ball is removed (sprite hidden,
@@ -86,6 +92,9 @@
   let playerSpeedVarKmh = 0;
   let playerAngleVarDeg = 0;
   const KMH_PER_WORLD_SPEED = 5; // 1 world-unit/sec ~= 5 km/h
+  // Hard ceiling on the angle fields: ±180° already sweeps every direction, so
+  // anything past it only wraps back over the same cone.
+  const MAX_ANGLE_VAR_DEG = 180;
 
   // Goal explosion toggle (G menu). Off = the goal lines are ignored entirely:
   // the ball plays on past them, nothing bursts and nothing leaves play. The
@@ -813,6 +822,83 @@
     g.lineTo(at.x + h, at.y - h);
   }
 
+  // Arc of radius r around `origin`, from angle a0 to a1. A polyline rather
+  // than PIXI's arc(), which would join the current point to the arc's start.
+  // Assumes lineStyle is already set.
+  function drawArc(g, origin, r, a0, a1) {
+    const segs = Math.max(2, Math.ceil(Math.abs(a1 - a0) / CONE_ARC_STEP));
+    for (let i = 0; i <= segs; i++) {
+      const ang = a0 + ((a1 - a0) * i) / segs;
+      const x = origin.x + r * Math.cos(ang);
+      const y = origin.y + r * Math.sin(ang);
+      if (i === 0) g.moveTo(x, y);
+      else g.lineTo(x, y);
+    }
+  }
+
+  // Spread preview for a randomized launch: where the aim arrow's tip can land
+  // once randomizeVel has applied its uniform draws. Two nested cones sharing
+  // their edges — an arc at the max power, one at the min — and no arrowheads,
+  // so the base aim arrow stays the only head on the field.
+  //
+  // Lengths invert computeAim: a drawn length L means speed
+  // (L - radius) / SPEED_DIVISOR, so a speed extreme maps back to
+  // L = speed * SPEED_DIVISOR + radius. The min is clamped at zero speed to
+  // match randomizeVel, which keeps the inner arc outside the outline circle.
+  function drawVarianceCone(
+    g,
+    origin,
+    aimTo,
+    radius,
+    speedVarKmh,
+    angleVarDeg,
+    color,
+    width,
+    alpha,
+  ) {
+    if (speedVarKmh <= 0 && angleVarDeg <= 0) return;
+    const dx = aimTo.x - origin.x;
+    const dy = aimTo.y - origin.y;
+    const baseLen = Math.hypot(dx, dy);
+    // A zero-speed base has no direction to vary; randomizeVel leaves it alone.
+    if (baseLen <= radius + 1e-6) return;
+
+    const baseAng = Math.atan2(dy, dx);
+    const halfAng = angleVarDeg * (Math.PI / 180);
+    const baseSpeed = (baseLen - radius) / SPEED_DIVISOR;
+    const dSpeed = speedVarKmh / KMH_PER_WORLD_SPEED;
+    const lenAt = (s) => Math.max(0, s) * SPEED_DIVISOR + radius;
+    const lenMax = lenAt(baseSpeed + dSpeed);
+    const lenMin = lenAt(baseSpeed - dSpeed);
+    const coneW = width * CONE_WIDTH_SCALE;
+    const coneA = alpha * CONE_ALPHA_SCALE;
+
+    // No angle variance: the edges collapse onto the base ray and the arcs
+    // collapse to points, so show the power range as a min and a max arrow.
+    if (halfAng <= 0) {
+      const tip = (len) => ({
+        x: origin.x + Math.cos(baseAng) * len,
+        y: origin.y + Math.sin(baseAng) * len,
+      });
+      drawArrow(g, origin, tip(lenMin), color, coneW, coneA);
+      drawArrow(g, origin, tip(lenMax), color, coneW, coneA);
+      return;
+    }
+
+    g.lineStyle(coneW, color, coneA);
+    for (const sign of [-1, 1]) {
+      const ang = baseAng + sign * halfAng;
+      const ax = Math.cos(ang);
+      const ay = Math.sin(ang);
+      g.moveTo(origin.x + ax * radius, origin.y + ay * radius);
+      g.lineTo(origin.x + ax * lenMax, origin.y + ay * lenMax);
+    }
+    drawArc(g, origin, lenMax, baseAng - halfAng, baseAng + halfAng);
+    // Equal min and max means no speed variance: one arc is the whole cone.
+    if (lenMax - lenMin > 1e-6)
+      drawArc(g, origin, lenMin, baseAng - halfAng, baseAng + halfAng);
+  }
+
   // Launch direction + speed from an aim origin and the current mouse world pos.
   // radius is the origin's outline-circle radius: distance is measured from the
   // edge of that circle (not its center), and a cursor inside the circle yields
@@ -874,6 +960,17 @@
       if (velIsZero(armedShot.vel)) {
         drawCross(armedGfx, armedShot.ballPos, ARMED_ARROW_COLOR, LINE_W, 0.45);
       } else {
+        drawVarianceCone(
+          armedGfx,
+          armedShot.ballPos,
+          armedShot.aimTo,
+          ballRadius,
+          ballSpeedVarKmh,
+          ballAngleVarDeg,
+          ARMED_ARROW_COLOR,
+          LINE_W,
+          0.45,
+        );
         drawArrow(
           armedGfx,
           armedShot.ballPos,
@@ -901,6 +998,17 @@
           0.45,
         );
       } else {
+        drawVarianceCone(
+          armedGfx,
+          playerShot.ballPos,
+          playerShot.aimTo,
+          playerRadius,
+          playerSpeedVarKmh,
+          playerAngleVarDeg,
+          ARMED_ARROW_COLOR,
+          LINE_W,
+          0.45,
+        );
         drawArrow(
           armedGfx,
           playerShot.ballPos,
@@ -939,7 +1047,20 @@
       liveGfx.endFill();
       const aim = computeAim(placedBallPos, mouseW, ballRadius);
       if (aim.inside) drawCross(liveGfx, placedBallPos, ARROW_COLOR, LINE_W, 1);
-      else drawArrow(liveGfx, placedBallPos, aim.aimTo, ARROW_COLOR, LINE_W, 1);
+      else {
+        drawVarianceCone(
+          liveGfx,
+          placedBallPos,
+          aim.aimTo,
+          ballRadius,
+          ballSpeedVarKmh,
+          ballAngleVarDeg,
+          ARROW_COLOR,
+          LINE_W,
+          1,
+        );
+        drawArrow(liveGfx, placedBallPos, aim.aimTo, ARROW_COLOR, LINE_W, 1);
+      }
       setStatus(
         "AIMING — speed " +
           aim.speed.toFixed(2) +
@@ -958,8 +1079,20 @@
       const aim = computeAim(placedPlayerPos, mouseW, playerRadius);
       if (aim.inside)
         drawCross(liveGfx, placedPlayerPos, ARROW_COLOR, LINE_W, 1);
-      else
+      else {
+        drawVarianceCone(
+          liveGfx,
+          placedPlayerPos,
+          aim.aimTo,
+          playerRadius,
+          playerSpeedVarKmh,
+          playerAngleVarDeg,
+          ARROW_COLOR,
+          LINE_W,
+          1,
+        );
         drawArrow(liveGfx, placedPlayerPos, aim.aimTo, ARROW_COLOR, LINE_W, 1);
+      }
       setStatus(
         "AIMING PLAYER — speed " +
           aim.speed.toFixed(2) +
@@ -1839,8 +1972,8 @@
   const settingsRows = [];
 
   // Each spec: label, current getter, setter, slider max (clamps slider only —
-  // the numeric box is uncapped), slider step. bool:true renders a single
-  // checkbox instead and ignores max/step.
+  // the numeric box is uncapped unless the spec sets `limit`), slider step.
+  // bool:true renders a single checkbox instead and ignores max/step.
   const PARAM_FIELDS = [
     {
       label: "Ball speed ± (km/h)",
@@ -1854,6 +1987,7 @@
       get: () => ballAngleVarDeg,
       set: (v) => (ballAngleVarDeg = v),
       max: 45,
+      limit: MAX_ANGLE_VAR_DEG,
       step: 1,
     },
     {
@@ -1868,6 +2002,7 @@
       get: () => playerAngleVarDeg,
       set: (v) => (playerAngleVarDeg = v),
       max: 45,
+      limit: MAX_ANGLE_VAR_DEG,
       step: 1,
     },
     {
@@ -1901,6 +2036,12 @@
       set: (v) => (goalExplosionEnabled = v),
     },
   ];
+
+  // A field's value is always floored at 0; `max` only bounds the slider thumb,
+  // so a field needs `limit` to also bound what can be typed into the box.
+  function clampField(field, v) {
+    return Math.min(Math.max(0, v), field.limit == null ? Infinity : field.limit);
+  }
 
   function buildSettings() {
     if (settingsEl) return;
@@ -1960,6 +2101,7 @@
       const box = document.createElement("input");
       box.type = "number";
       box.min = "0";
+      if (field.limit != null) box.max = String(field.limit);
       box.step = String(field.step);
       box.value = String(field.get());
       box.style.cssText =
@@ -1967,14 +2109,19 @@
 
       // Two-way bind: slider drag -> box + state; box input -> slider + state.
       slider.addEventListener("input", () => {
-        const v = parseFloat(slider.value) || 0;
+        const v = clampField(field, parseFloat(slider.value) || 0);
         field.set(v);
         box.value = String(v);
       });
       box.addEventListener("input", () => {
-        const v = Math.max(0, parseFloat(box.value) || 0);
+        const v = clampField(field, parseFloat(box.value) || 0);
         field.set(v);
         slider.value = String(v); // slider clamps its own thumb to [0, max]
+      });
+      // Typing is never interrupted: `input` only clamps the state, so the box
+      // text is normalized once the edit is committed (blur / Enter).
+      box.addEventListener("change", () => {
+        box.value = String(clampField(field, parseFloat(box.value) || 0));
       });
 
       row.appendChild(lbl);
