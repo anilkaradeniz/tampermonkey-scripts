@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NitroClash — Advanced Train Mode
 // @namespace    nc-train-advanced
-// @version      0.4.1
+// @version      0.4.2
 // @description  Hotkeys for the client-side train sandbox: place the ball, aim + set launch speed, replay the shot, place the headless opponent, mirror the setup across the field center (M), update parameters — speed/angle randomization, randomized launch-delay window, shot timer, goal explosion on/off (G). Collapsible hotkey overlay. Goals past the goal lines trigger the game's native goal explosion with a physical pushback (ball removed until the next E; no reset, the sandbox idles) — unless goal explosion is switched off, which lets the ball play on past the lines. The shot timer pops the ball where it is after the launch: fragments burst and it explodes at 1/3 strength.
 // @author       parasetanol
 // @match        *://nitroclash.io/*
@@ -54,12 +54,10 @@
   // impulse uses the goal constants scaled by this. No camera shake and no
   // goal flash — a pop is not a goal and can happen anywhere on the field.
   const POP_EXPLOSION_SCALE = 1 / 3;
-  // Where an out-of-play ball is parked (goal or shot-timer pop). The game
-  // copies the body position onto the ball sprite on every render frame, even
-  // for an inactive body, so parking the body off-field takes the sprite with
-  // it — no sprite lookup needed. E brings the ball back.
-  const BALL_PARK_X = -1000;
-  const BALL_PARK_Y = -1000;
+  // The game draws its ball sprite 2·BALL_RADIUS·1.1 wide (and square); player
+  // sprites use PLAYER_RADIUS. That size is how findBallSprite() picks the ball
+  // out of the display tree.
+  const BALL_SPRITE_SCALE = 1.1;
   // ================================================================
 
   const LOG = "[NC-Train]";
@@ -449,7 +447,7 @@
   // ============================================================
   // Copies the game's goal-scored handler physics/visuals (its Wn function):
   // 20 "ball-part" fragments burst from the ball, the ball is taken out of play
-  // (body deactivated and parked off-field, which takes its sprite along), the
+  // (sprite hidden and body deactivated where it died, like the game), the
   // scored-on goal's flash sprite flickers after 1s, the camera shakes, and a
   // radial impulse shoves nearby bodies. No score/banner/reset — the sandbox
   // idles with the ball gone until E brings it back. popBall() (shot timer)
@@ -503,16 +501,16 @@
     clearShotPopTimer(); // the ball is leaving play; nothing left to pop
     goalActive = true;
     goalShakeStart = performance.now();
-    // getPosition() hands back the body's live transform vector, so snapshot
-    // the scoring spot before removeBallFromPlay() parks the body off-field.
+    // getPosition() hands back the body's live transform vector, so copy the
+    // scalars out — the burst and the impulse both want the scoring spot.
     const bp = ballBody.getPosition();
     const px = bp.x;
     const py = bp.y;
 
     burstBallFragments(px, py);
 
-    // Remove the ball: deactivate its body and park it off-field. The rest of
-    // the world keeps simulating.
+    // Remove the ball: hide its sprite and deactivate its body where it stands.
+    // The rest of the world keeps simulating.
     removeBallFromPlay();
 
     // Physical pushback. The ball is already out of the simulation, so only
@@ -555,7 +553,7 @@
     shotPopTimer = null;
     if (goalActive || !trainerActive()) return;
     if (ballBody.isActive && !ballBody.isActive()) return;
-    // Snapshot before parking — getPosition() is the body's live vector.
+    // Copy the scalars out — getPosition() is the body's live vector.
     const bp = ballBody.getPosition();
     const px = bp.x;
     const py = bp.y;
@@ -581,21 +579,49 @@
     }
   }
 
-  // Take the ball out of play: stop it, deactivate the body, then park it far
-  // off-field. Deactivating alone leaves the sprite sitting where the ball died
-  // (the game keeps copying the body position onto it every render frame), so
-  // the park is what actually gets it off screen. The next E reactivates the
-  // body via restoreBallAfterGoal() and playShot() gives it a real position.
+  // Take the ball out of play: stop it, deactivate the body so nothing can
+  // collide with it, and hide the sprite — what the game's own handler does. The
+  // body stays where the ball died. Moving it off-field would hide the sprite
+  // too (the game copies the body position onto it every render frame), but the
+  // camera frames the ball in two of its three modes, so the view would follow
+  // it out. The next E reactivates the body via restoreBallAfterGoal() and
+  // playShot() gives it a real position.
   function removeBallFromPlay() {
     if (!ballBody) return;
     const P = window.planck;
     ballBody.setLinearVelocity(P.Vec2(0, 0));
     ballBody.setAngularVelocity(0);
     ballBody.setActive(false);
-    ballBody.setTransform(
-      P.Vec2(BALL_PARK_X, BALL_PARK_Y),
-      ballBody.getAngle(),
-    );
+    const sprite = findBallSprite();
+    if (sprite) sprite.visible = false;
+    else log("ball sprite not found; the ball stays drawn where it died");
+  }
+
+  // The game keeps its ball sprite in a closure with no global handle, so it has
+  // to be resolved out of the display tree. Two predicates pin it down tree-wide:
+  // the game stamps lastPhysicsPosition onto every sprite it drives from a body
+  // (only the ball and the players), and of those the ball is the one sized off
+  // BALL_RADIUS while the players are sized off PLAYER_RADIUS. The game sets both
+  // sizes explicitly, so a ball skin doesn't move them. Match load rebuilds the
+  // sprite, hence the parent re-check on every call and the drop in
+  // resetGoalState().
+  let ballSprite = null;
+
+  function findBallSprite() {
+    if (ballSprite && ballSprite.parent) return ballSprite;
+    ballSprite = null;
+    if (!pixiStage || !ballBody) return null;
+    const wantW = 2 * ballRadius * BALL_SPRITE_SCALE;
+    const queue = [pixiStage];
+    while (queue.length) {
+      const node = queue.shift();
+      if (node.lastPhysicsPosition && Math.abs(node.width - wantW) <= 0.05) {
+        ballSprite = node;
+        return ballSprite;
+      }
+      if (node.children) for (const c of node.children) queue.push(c);
+    }
+    return null;
   }
 
   // Fragment burst at (px, py): positions/sizes/velocities match the game —
@@ -708,19 +734,23 @@
   }
 
   // E with an armed ball calls this before re-placing the ball; a shot-timer
-  // pop parks the ball the same way, so it restores the same way. The ball is
-  // still at the park spot on return — the caller must give it a position.
+  // pop hides the ball the same way, so it restores the same way. The ball is
+  // still where it died on return — the caller must give it a position.
   function restoreBallAfterGoal() {
     cancelGoalFx();
     if (ballBody) ballBody.setActive(true);
+    const sprite = findBallSprite();
+    if (sprite) sprite.visible = true;
     goalActive = false;
   }
 
   // World swap mid-goal: old bodies/sprites are gone, just drop the state. A
-  // pending pop would fire at a stale ball, so drop that too.
+  // pending pop would fire at a stale ball, so drop that too. The next match
+  // builds a fresh ball sprite (visible), so the stale reference goes as well.
   function resetGoalState() {
     clearShotPopTimer();
     cancelGoalFx();
+    ballSprite = null;
     goalActive = false;
   }
 
