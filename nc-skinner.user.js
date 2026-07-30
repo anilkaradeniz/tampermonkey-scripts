@@ -2,7 +2,7 @@
 // @name         NitroClash Skinner
 // @author       parasetanol
 // @namespace    http://tampermonkey.net/
-// @version      0.5.5
+// @version      0.5.6
 // @description  Replace game skins via URL params or skin selector menu
 // @match        *://nitroclash.io/*
 // @match        *://www.nitroclash.io/*
@@ -2237,7 +2237,7 @@
     focusNextCb.addEventListener("change", () => {
       pendingFocusNext = focusNextCb.checked;
       activeFocusNext = focusNextCb.checked;
-      updateFocusNextBtn();
+      applyFocusNext();
       updateSaveBtn();
     });
 
@@ -2328,7 +2328,7 @@
       pendingFocusNext = false;
       activeFocusNext = false;
       focusNextCb.checked = false;
-      updateFocusNextBtn();
+      applyFocusNext();
       pendingDisableRacism = false;
       if (disableRacismCb) disableRacismCb.checked = false;
       panel.querySelector(
@@ -2446,6 +2446,9 @@
       const hp = document.getElementById("homepage");
       const visible =
         hp && hp.style.display !== "none" && hp.offsetParent !== null;
+      // Back on the homepage => the spectate session is over, even if its
+      // socket is still open. Drops the Focus Next bar and its Space hotkey.
+      if (visible) endSpectate();
       toggle.style.display = visible ? "" : "none";
       if (!visible) {
         panel.classList.remove("ncskinner-open");
@@ -2463,8 +2466,6 @@
       );
     }
     injectStyles();
-    buildFocusNextBtn();
-    updateFocusNextBtn();
     const catalog = await fetchSkinCatalog();
     const { toggle, panel, saveBtn } = buildPanel(catalog);
     watchMainPage(toggle, panel, saveBtn);
@@ -2771,16 +2772,25 @@
     );
   }
 
+  // The spectate socket outlives the spectate session (returning to the main
+  // page doesn't always close it), so the latch is also dropped whenever the
+  // homepage is up — see watchMainPage.
+  function endSpectate() {
+    if (_spectateSocket === null) return;
+    _spectateSocket = null;
+    applyFocusNext();
+  }
+
   let focusNextBar = null;
   function buildFocusNextBtn() {
-    if (focusNextBar) return;
+    if (focusNextBar || !document.body) return;
     focusNextBar = document.createElement("div");
     focusNextBar.id = "ncskinner-focus-next";
     // Mirrors the game's own #replay-controls geometry. z-index sits above the
     // canvas HUD (nitro-bar 3, quickchat 2) but below the game's full-screen
     // overlays (game-summary / replay-ui 40, chat-block 45).
     focusNextBar.style.cssText =
-      "display:none;position:absolute;bottom:0;left:0;width:100%;" +
+      "position:absolute;bottom:0;left:0;width:100%;" +
       "text-align:center;margin-bottom:8px;z-index:30;pointer-events:none";
     // A div, not a button, matching the game's markup — it also can't take
     // focus, so Space can't re-activate it and cycle twice per press.
@@ -2793,34 +2803,48 @@
     document.body.appendChild(focusNextBar);
   }
 
-  function updateFocusNextBtn() {
-    if (!focusNextBar) return;
-    focusNextBar.style.display =
-      activeFocusNext && isSpectating() ? "block" : "none";
-  }
-
   function isTypingInto(el) {
     if (!el) return false;
     const tag = el.tagName;
     return tag === "INPUT" || tag === "TEXTAREA" || el.isContentEditable;
   }
 
-  window.addEventListener(
-    "keydown",
-    (e) => {
-      if (e.keyCode !== 32 || e.repeat) return;
-      if (!activeFocusNext || !isSpectating()) return;
-      if (isTypingInto(e.target) || isTypingInto(document.activeElement))
-        return;
-      // The game binds Space to play/pause while a .ncr replay is open.
-      const replayUi = document.getElementById("replay-ui");
-      if (replayUi && replayUi.style.display === "block") return;
-      focusNext();
-      // No preventDefault: the game's own Space handling for a spectator is
-      // `brake = false` plus an input send the server ignores.
-    },
-    true,
-  );
+  function onFocusNextKeydown(e) {
+    if (e.keyCode !== 32 || e.repeat) return;
+    if (!activeFocusNext || !isSpectating()) return;
+    if (isTypingInto(e.target) || isTypingInto(document.activeElement)) return;
+    // The game binds Space to play/pause while a .ncr replay is open.
+    const replayUi = document.getElementById("replay-ui");
+    if (replayUi && replayUi.style.display === "block") return;
+    focusNext();
+    // No preventDefault: the game's own Space handling for a spectator is
+    // `brake = false` plus an input send the server ignores.
+  }
+
+  // Single gate for the whole feature: outside spectate mode the bar is not in
+  // the DOM (its clickable child can't sit over anything) and the Space hotkey
+  // is not bound, so nothing here is reachable from normal play, train mode or
+  // the main page.
+  let focusNextKeyBound = false;
+  function applyFocusNext() {
+    const on = activeFocusNext && isSpectating();
+    if (on) {
+      buildFocusNextBtn();
+      if (!focusNextKeyBound) {
+        window.addEventListener("keydown", onFocusNextKeydown, true);
+        focusNextKeyBound = true;
+      }
+      return;
+    }
+    if (focusNextBar) {
+      focusNextBar.remove();
+      focusNextBar = null;
+    }
+    if (focusNextKeyBound) {
+      window.removeEventListener("keydown", onFocusNextKeydown, true);
+      focusNextKeyBound = false;
+    }
+  }
 
   function hookWebSocketForSounds() {
     const origSend = WebSocket.prototype.send;
@@ -2834,19 +2858,22 @@
           } catch (_) {}
         });
         this.addEventListener("close", () => {
-          if (_spectateSocket === this) {
-            _spectateSocket = null;
-            updateFocusNextBtn();
-          }
+          if (_spectateSocket === this) endSpectate();
         });
       }
       const data = args[0];
-      // [7, 1] is the spectate join — see focusNext() above
-      if (data instanceof ArrayBuffer && data.byteLength >= 2) {
+      // [7, 1] is the spectate join — see focusNext() above. Skipped entirely
+      // when the setting is off; the panel that toggles it is homepage-only, so
+      // it can't be switched on mid-session with the join already sent.
+      if (
+        activeFocusNext &&
+        data instanceof ArrayBuffer &&
+        data.byteLength >= 2
+      ) {
         const head = new DataView(data);
         if (head.getUint8(0) === 7 && head.getUint8(1) === 1) {
           _spectateSocket = this;
-          updateFocusNextBtn();
+          applyFocusNext();
         }
       }
       // Snap keyboard steering to 45° angles
