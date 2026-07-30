@@ -2,7 +2,7 @@
 // @name         NitroClash — Advanced Train Mode
 // @namespace    nc-train-advanced
 // @version      0.4.2
-// @description  Hotkeys for the client-side train sandbox: place the ball, aim + set launch speed, replay the shot, place the headless opponent, mirror the setup across the field center (M), update parameters — speed/angle randomization, randomized launch-delay window, shot timer, goal explosion on/off (G). Collapsible hotkey overlay. Goals past the goal lines trigger the game's native goal explosion with a physical pushback (ball removed until the next E; no reset, the sandbox idles) — unless goal explosion is switched off, which lets the ball play on past the lines. The shot timer pops the ball where it is after the launch: fragments burst and it explodes at 1/3 strength.
+// @description  Hotkeys for the client-side train sandbox: place the ball, aim + set launch speed, replay the shot, place the headless opponent, mirror the setup across the field center (M), update parameters — speed/angle randomization, randomized launch-delay window, shot timer, goal explosion on/off, hide arrows in play (G). Collapsible hotkey overlay. With hide arrows in play on, E drops the placement decals at half the minimum launch delay (immediately when no player launch is armed) so the launch runs on a bare field; any trainer hotkey except Q brings them back. Goals past the goal lines trigger the game's native goal explosion with a physical pushback (ball removed until the next E; no reset, the sandbox idles) — unless goal explosion is switched off, which lets the ball play on past the lines. The shot timer pops the ball where it is after the launch: fragments burst and it explodes at 1/3 strength.
 // @author       parasetanol
 // @match        *://nitroclash.io/*
 // @match        *://www.nitroclash.io/*
@@ -101,6 +101,12 @@
   // shot-timer pop is independent and still fires.
   let goalExplosionEnabled = true;
 
+  // Hide-arrows-in-play toggle (G menu). On = every E suppresses the persistent
+  // decals (armed ball, player launch, opponent markers) partway through the
+  // pre-launch delay, so the launch happens with a bare field. Any trainer
+  // hotkey except Q brings them back.
+  let hideArrowsInPlay = false;
+
   let ballBody = null;
   let localPlayerBody = null;
   let opponentBody = null;
@@ -134,6 +140,10 @@
   let shotPopTimer = null;
   // While true, the local player is pinned still (during the pre-launch delay)
   let launchPending = false;
+  // While true, redraw skips the persistent decal layer (see hideArrowsInPlay)
+  let decalsHidden = false;
+  // Pending id of the timer that sets decalsHidden
+  let hideDecalsTimer = null;
   const OPP_REMOVE_RADIUS_FACTOR = 1.2; // click within this * playerRadius removes a marker
 
   // Mouse in client (viewport) pixels
@@ -160,6 +170,7 @@
         // Old spawned bodies/sprites belonged to the previous world/stage.
         spawnedOpponents = [];
         resetGoalState();
+        showDecals(); // a hide pending from the old world must not fire here
         log("captured planck World");
       }
       // Pin the local player still during the R flow. Runs after the game has
@@ -954,7 +965,7 @@
     armedGfx.clear();
 
     // Persistent armed-shot preview
-    if (armedShot) {
+    if (!decalsHidden && armedShot) {
       armedGfx.lineStyle(LINE_W * 0.8, ARMED_BALL_COLOR, 0.45);
       armedGfx.drawCircle(armedShot.ballPos.x, armedShot.ballPos.y, ballRadius);
       if (velIsZero(armedShot.vel)) {
@@ -982,7 +993,7 @@
       }
     }
     // Persistent player-launch preview
-    if (playerShot) {
+    if (!decalsHidden && playerShot) {
       armedGfx.lineStyle(LINE_W * 0.8, ARMED_PLAYER_COLOR, 0.45);
       armedGfx.drawCircle(
         playerShot.ballPos.x,
@@ -1021,7 +1032,7 @@
     }
     // Persistent opponent markers; launched ones also show their aim arrow
     // (or a cross for a zero-speed launch).
-    for (let i = 0; i < oppMarkers.length; i++) {
+    for (let i = 0; !decalsHidden && i < oppMarkers.length; i++) {
       const m = oppMarkers[i];
       armedGfx.lineStyle(LINE_W * 0.8, OPP_GHOST_COLOR, 0.55);
       armedGfx.drawCircle(m.x, m.y, playerRadius);
@@ -1220,6 +1231,41 @@
     } else {
       launch(); // no player armed: ball + any launched opponents fire immediately
     }
+    scheduleDecalHide(!!pShot);
+  }
+
+  // Drop the persistent decals partway through the pre-launch delay, so the
+  // launch itself is unaided. The deadline is half the delay window's MINIMUM,
+  // not half the roll: a fixed vanish moment leaks nothing about when this E's
+  // launch actually fires. Without a player launch there is no delay at all, so
+  // the decals go at once. Called on every E; a no-op while the toggle is off.
+  function scheduleDecalHide(delayed) {
+    if (hideDecalsTimer) {
+      clearTimeout(hideDecalsTimer);
+      hideDecalsTimer = null;
+    }
+    if (!hideArrowsInPlay) return;
+    const after = delayed
+      ? Math.min(launchDelayMinMs, launchDelayMaxMs) / 2
+      : 0;
+    if (after <= 0) {
+      decalsHidden = true; // no wait to schedule; skip a frame of visibility
+      return;
+    }
+    hideDecalsTimer = setTimeout(() => {
+      hideDecalsTimer = null;
+      decalsHidden = true;
+    }, after);
+  }
+
+  // Bring the decals back and drop any pending hide. Every trainer hotkey except
+  // Q runs this; E runs it too, then re-arms the hide via playShot.
+  function showDecals() {
+    if (hideDecalsTimer) {
+      clearTimeout(hideDecalsTimer);
+      hideDecalsTimer = null;
+    }
+    decalsHidden = false;
   }
 
   // Uniform draw from the launch-delay window, re-rolled on every E. Order
@@ -1648,6 +1694,11 @@
     );
   }
 
+  // Trainer hotkeys that restore hidden decals, minus Q (overlay toggle only)
+  // and G/ESC (handled in the capture listener below, which swallows them before
+  // the main handler runs). SHIFT variants share these keys.
+  const DECAL_RESTORE_KEYS = new Set(["r", "t", "f", "e", "m", "c", "v"]);
+
   // Global G / ESC: opening & closing the parameters panel must win over ALL
   // focus. Registered before the shield (below) and the main handler, so it
   // fires first in the capture phase — even when a panel input has focus (where
@@ -1671,6 +1722,9 @@
       } else {
         return;
       }
+      // Both are trainer hotkeys, and this listener swallows them, so restore
+      // hidden decals here instead of in the main handler.
+      showDecals();
       e.preventDefault();
       e.stopImmediatePropagation();
     },
@@ -1699,6 +1753,10 @@
       if (isTypingTarget(document.activeElement)) return;
 
       const k = e.key.toLowerCase();
+      // Any trainer hotkey except Q un-hides the decals. Q only toggles the
+      // overlay list, so it must leave a hidden field hidden. Game keys (WASD,
+      // etc.) fall through untouched.
+      if (DECAL_RESTORE_KEYS.has(k) || e.key === "Escape") showDecals();
       if (k === "r") {
         if (e.shiftKey) {
           // SHIFT+R: remove the ball placement entirely.
@@ -1802,7 +1860,7 @@
     ["M", "Mirror setup across field center (again to reset)"],
     ["⇧R/T/F", "Remove ball / player / all opponents"],
     ["C / V", "Copy / paste setup code"],
-    ["G", "Update parameters (variance, delay, shot timer, goal explosion)"],
+    ["G", "Update parameters (variance, delay, timer, explosion, hide arrows)"],
     ["Q", "Toggle this list"],
     ["ESC", "Cancel placement"],
   ];
@@ -2035,6 +2093,17 @@
       get: () => goalExplosionEnabled,
       set: (v) => (goalExplosionEnabled = v),
     },
+    {
+      // On = E drops the persistent decals at half the min launch delay (at once
+      // without a player launch). Switching it off brings them straight back.
+      label: "Hide arrows in play",
+      bool: true,
+      get: () => hideArrowsInPlay,
+      set: (v) => {
+        hideArrowsInPlay = v;
+        if (!v) showDecals();
+      },
+    },
   ];
 
   // A field's value is always floored at 0; `max` only bounds the slider thumb,
@@ -2183,6 +2252,7 @@
       updateSpawnedSprites();
     } else {
       if (state === State.SETTINGS) closeSettings();
+      showDecals(); // leaving a match must not strand a pending/active hide
       if (liveGfx) {
         liveGfx.clear();
         if (armedGfx) armedGfx.clear();
