@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NitroClash — Advanced Train Mode
 // @namespace    nc-train-advanced
-// @version      0.4.2
+// @version      0.4.3
 // @description  Hotkeys for the client-side train sandbox: place the ball, aim + set launch speed, replay the shot, place the headless opponent, mirror the setup across the field center (M), update parameters — speed/angle randomization, randomized launch-delay window, shot timer, goal explosion on/off, hide arrows in play (G). Collapsible hotkey overlay. With hide arrows in play on, E drops the placement decals at half the minimum launch delay (immediately when no player launch is armed) so the launch runs on a bare field; any trainer hotkey except Q brings them back. Goals past the goal lines trigger the game's native goal explosion with a physical pushback (ball removed until the next E; no reset, the sandbox idles) — unless goal explosion is switched off, which lets the ball play on past the lines. The shot timer pops the ball where it is after the launch: fragments burst and it explodes at 1/3 strength.
 // @author       parasetanol
 // @match        *://nitroclash.io/*
@@ -1658,6 +1658,92 @@
     lastClickAt = now;
     handlePlacementClick();
   }
+
+  // ============================================================
+  // G panel pointer input
+  // ============================================================
+  // The game binds mousedown at capture phase and preventDefault()s it, which
+  // kills focus and the native slider drag inside the panel. Whoever registers
+  // first wins that phase and we can lose the race — another userscript injected
+  // ahead of us delays us past the game's own registration — so the panel does
+  // not use the mousedown default at all. It is driven from pointerdown, which
+  // the game does not bind, and the shield below preventDefault()s that, which
+  // suppresses the compatibility mousedown/click so the game never sees the
+  // press either. Registered before the shield so it still runs after the
+  // shield's stopImmediatePropagation.
+  // On a browser without pointer events only mousedown fires, and there the
+  // game may still act on a panel press.
+  const PANEL_THUMB_W = 16; // native range thumb; travel is inset by half of it
+  const HAS_POINTER = "onpointerdown" in window;
+  let panelDrag = null; // range input being dragged, else null
+
+  function panelSliderSet(slider, clientX) {
+    const r = slider.getBoundingClientRect();
+    const min = parseFloat(slider.min) || 0;
+    const max = parseFloat(slider.max) || 0;
+    const step = parseFloat(slider.step) || 1;
+    const travel = Math.max(1, r.width - PANEL_THUMB_W);
+    const t = (clientX - r.left - PANEL_THUMB_W / 2) / travel;
+    const raw = min + Math.min(Math.max(t, 0), 1) * (max - min);
+    const v = Math.min(max, Math.max(min, Math.round(raw / step) * step));
+    if (String(v) === slider.value) return;
+    slider.value = String(v);
+    // The row's own "input" listener owns the field write and the box update.
+    slider.dispatchEvent(new Event("input"));
+  }
+
+  function panelPress(e) {
+    const t = e.target;
+    if (!t || t.tagName !== "INPUT") return;
+    if (t.type === "range") {
+      panelDrag = t;
+      panelSliderSet(t, e.clientX);
+    } else if (t.type === "checkbox") {
+      t.checked = !t.checked;
+      t.dispatchEvent(new Event("change"));
+    } else {
+      // No mousedown default means no caret placement either; select instead so
+      // a typed value replaces the old one.
+      t.focus();
+      t.select();
+    }
+  }
+
+  for (const type of ["pointerdown", "mousedown"]) {
+    window.addEventListener(
+      type,
+      (e) => {
+        // Where pointer events exist the mousedown twin is suppressed anyway, so
+        // it is ignored outright rather than deduped on a timer — a timer window
+        // would also eat the second half of a fast double-click.
+        if (type === "mousedown" && HAS_POINTER) return;
+        if (state !== State.SETTINGS || e.button !== 0) return;
+        if (!settingsEl || !settingsEl.contains(e.target)) return;
+        panelPress(e);
+      },
+      true,
+    );
+  }
+  // Drag tracking is not bound to the slider: the pointer leaves it constantly.
+  for (const type of ["pointermove", "mousemove"]) {
+    window.addEventListener(
+      type,
+      (e) => {
+        if (panelDrag) panelSliderSet(panelDrag, e.clientX);
+      },
+      true,
+    );
+  }
+  for (const type of ["pointerup", "mouseup", "pointercancel"]) {
+    window.addEventListener(
+      type,
+      () => {
+        panelDrag = null;
+      },
+      true,
+    );
+  }
+
   for (const type of [
     "mousedown",
     "mouseup",
@@ -1670,14 +1756,13 @@
       type,
       (e) => {
         if (!trainerActive() || !placingActive()) return;
-        // Settings menu is open. Events on the panel must reach its inputs, but
-        // the game binds capture-phase mousedown/mouseup that preventDefault
-        // (killing focus/drag). We run at document-start (before the game), so
-        // stopImmediatePropagation here blocks the game's handler while leaving
-        // the native input behavior intact. Canvas clicks are not placement.
+        // Settings menu is open. The panel's controls were already driven by the
+        // pointer layer above, so the press has nothing left to do here: kill its
+        // default action (that suppresses the compatibility mousedown/click, so
+        // the game gets no press at all) and keep it away from the game's own
+        // handlers. Canvas clicks are not placement.
         if (state === State.SETTINGS) {
-          if (settingsEl && settingsEl.contains(e.target))
-            e.stopImmediatePropagation();
+          if (settingsEl && settingsEl.contains(e.target)) swallow(e);
           return;
         }
         // ignore interactions on our overlay
@@ -2109,7 +2194,10 @@
   // A field's value is always floored at 0; `max` only bounds the slider thumb,
   // so a field needs `limit` to also bound what can be typed into the box.
   function clampField(field, v) {
-    return Math.min(Math.max(0, v), field.limit == null ? Infinity : field.limit);
+    return Math.min(
+      Math.max(0, v),
+      field.limit == null ? Infinity : field.limit,
+    );
   }
 
   function buildSettings() {
@@ -2229,6 +2317,7 @@
   function closeSettings() {
     if (state === State.SETTINGS) {
       state = State.IDLE;
+      panelDrag = null; // panel can close mid-drag (G/ESC, or train mode ending)
       setStatus("");
     }
   }
