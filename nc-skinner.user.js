@@ -2,7 +2,7 @@
 // @name         NitroClash Skinner
 // @author       parasetanol
 // @namespace    http://tampermonkey.net/
-// @version      0.5.4
+// @version      0.5.5
 // @description  Replace game skins via URL params or skin selector menu
 // @match        *://nitroclash.io/*
 // @match        *://www.nitroclash.io/*
@@ -72,6 +72,7 @@
   const HIDE_MUTED_CHATS_KEY = "ncskinner_hide_muted_chats";
   const DISABLE_RACISM_KEY = "ncskinner_disable_racism";
   const SNAP_45_KEY = "ncskinner_snap_45";
+  const FOCUS_NEXT_KEY = "ncskinner_focus_next";
 
   // ── April Fools ─────────────────────────────────────────────────────
   const _now = new Date();
@@ -679,6 +680,7 @@
   const savedOverlayColor = getCookie(OVERLAY_COLOR_KEY) || "";
   const savedHideMutedChats = getCookie(HIDE_MUTED_CHATS_KEY) === "1";
   const savedSnap45 = getCookie(SNAP_45_KEY) !== "0";
+  const savedFocusNext = getCookie(FOCUS_NEXT_KEY) !== "0";
   const savedDisableRacism = _disableRacism;
 
   let activeUiMode = savedUiMode;
@@ -695,6 +697,7 @@
   let activeOverlayColor = savedOverlayColor;
   let activeHideMutedChats = savedHideMutedChats;
   let activeSnap45 = savedSnap45;
+  let activeFocusNext = savedFocusNext;
 
   let uiStyleEl = null;
   let cursorStyleEl = null;
@@ -1468,6 +1471,7 @@
     let pendingOverlayColor = savedOverlayColor;
     let pendingHideMutedChats = savedHideMutedChats;
     let pendingSnap45 = savedSnap45;
+    let pendingFocusNext = savedFocusNext;
     let pendingDisableRacism = savedDisableRacism;
 
     // Toggle button
@@ -1678,6 +1682,7 @@
 
     html += '<div class="ncskinner-ui-section">Input</div>';
     html += `<label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="ncskinner-snap45-cb"${savedSnap45 ? " checked" : ""}><span class="ncskinner-names-label" style="margin:0">Snap keyboard steering to 45° angles</span></label>`;
+    html += `<label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="ncskinner-focus-next-cb"${savedFocusNext ? " checked" : ""}><span class="ncskinner-names-label" style="margin:0">Focus next while spectating (Space)</span></label>`;
 
     html += "</div>"; // close ui-content
 
@@ -1715,6 +1720,7 @@
         pendingOverlayColor !== savedOverlayColor ||
         pendingHideMutedChats !== savedHideMutedChats ||
         pendingSnap45 !== savedSnap45 ||
+        pendingFocusNext !== savedFocusNext ||
         pendingDisableRacism !== savedDisableRacism
       );
     }
@@ -2226,6 +2232,15 @@
       updateSaveBtn();
     });
 
+    // Focus next (spectating)
+    const focusNextCb = panel.querySelector("#ncskinner-focus-next-cb");
+    focusNextCb.addEventListener("change", () => {
+      pendingFocusNext = focusNextCb.checked;
+      activeFocusNext = focusNextCb.checked;
+      updateFocusNextBtn();
+      updateSaveBtn();
+    });
+
     // Clear all — reset pending to defaults
     panel.querySelector(".ncskinner-clear").addEventListener("click", () => {
       for (const param of paramKeys) {
@@ -2310,6 +2325,10 @@
       pendingSnap45 = false;
       activeSnap45 = false;
       snap45Cb.checked = false;
+      pendingFocusNext = false;
+      activeFocusNext = false;
+      focusNextCb.checked = false;
+      updateFocusNextBtn();
       pendingDisableRacism = false;
       if (disableRacismCb) disableRacismCb.checked = false;
       panel.querySelector(
@@ -2405,6 +2424,7 @@
       }
       setCookie(HIDE_MUTED_CHATS_KEY, pendingHideMutedChats ? "1" : "0");
       setCookie(SNAP_45_KEY, pendingSnap45 ? "1" : "0");
+      setCookie(FOCUS_NEXT_KEY, pendingFocusNext ? "1" : "0");
       if (_isAprilFirst) {
         // On April 1st: save user's explicit choice
         setCookie(DISABLE_RACISM_KEY, pendingDisableRacism ? "1" : "0");
@@ -2443,6 +2463,8 @@
       );
     }
     injectStyles();
+    buildFocusNextBtn();
+    updateFocusNextBtn();
     const catalog = await fetchSkinCatalog();
     const { toggle, panel, saveBtn } = buildPanel(catalog);
     watchMainPage(toggle, panel, saveBtn);
@@ -2728,6 +2750,78 @@
     true,
   );
 
+  // ── Focus next (spectating) ────────────────────────────────────────
+  // The game keeps its camera target in a closure-scoped variable (`ce` in the
+  // bundle): the framing function is called with `7 == ne ? jt : ce`, and an
+  // out-of-range value frames the ball instead of a player. Zoom and cam mode
+  // are computed from that target, which is why one variable covers every cam
+  // type. `ce` can't be assigned from here, but the game exports the replay
+  // UI's focus-next as `nitroclash.replayControl(2)` — `++ce > fe.length &&
+  // (ce = -1)`. The second argument suppresses the replay overlay fade-in.
+  function focusNext() {
+    window.nitroclash?.replayControl?.(2, true);
+  }
+
+  // Spectating is detected from outgoing traffic: the spectate join is [7, 1],
+  // where a normal play join is [1, ...]. Only the spectator branch sends it.
+  let _spectateSocket = null;
+  function isSpectating() {
+    return (
+      _spectateSocket !== null && _spectateSocket.readyState === WebSocket.OPEN
+    );
+  }
+
+  let focusNextBar = null;
+  function buildFocusNextBtn() {
+    if (focusNextBar) return;
+    focusNextBar = document.createElement("div");
+    focusNextBar.id = "ncskinner-focus-next";
+    // Mirrors the game's own #replay-controls geometry. z-index sits above the
+    // canvas HUD (nitro-bar 3, quickchat 2) but below the game's full-screen
+    // overlays (game-summary / replay-ui 40, chat-block 45).
+    focusNextBar.style.cssText =
+      "display:none;position:absolute;bottom:0;left:0;width:100%;" +
+      "text-align:center;margin-bottom:8px;z-index:30;pointer-events:none";
+    // A div, not a button, matching the game's markup — it also can't take
+    // focus, so Space can't re-activate it and cycle twice per press.
+    const btn = document.createElement("div");
+    btn.className = "button";
+    btn.textContent = "Focus Next";
+    btn.style.pointerEvents = "auto";
+    btn.addEventListener("click", focusNext);
+    focusNextBar.appendChild(btn);
+    document.body.appendChild(focusNextBar);
+  }
+
+  function updateFocusNextBtn() {
+    if (!focusNextBar) return;
+    focusNextBar.style.display =
+      activeFocusNext && isSpectating() ? "block" : "none";
+  }
+
+  function isTypingInto(el) {
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || el.isContentEditable;
+  }
+
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.keyCode !== 32 || e.repeat) return;
+      if (!activeFocusNext || !isSpectating()) return;
+      if (isTypingInto(e.target) || isTypingInto(document.activeElement))
+        return;
+      // The game binds Space to play/pause while a .ncr replay is open.
+      const replayUi = document.getElementById("replay-ui");
+      if (replayUi && replayUi.style.display === "block") return;
+      focusNext();
+      // No preventDefault: the game's own Space handling for a spectator is
+      // `brake = false` plus an input send the server ignores.
+    },
+    true,
+  );
+
   function hookWebSocketForSounds() {
     const origSend = WebSocket.prototype.send;
     WebSocket.prototype.send = function (...args) {
@@ -2739,9 +2833,23 @@
             handleSoundMessage(new DataView(e.data));
           } catch (_) {}
         });
+        this.addEventListener("close", () => {
+          if (_spectateSocket === this) {
+            _spectateSocket = null;
+            updateFocusNextBtn();
+          }
+        });
+      }
+      const data = args[0];
+      // [7, 1] is the spectate join — see focusNext() above
+      if (data instanceof ArrayBuffer && data.byteLength >= 2) {
+        const head = new DataView(data);
+        if (head.getUint8(0) === 7 && head.getUint8(1) === 1) {
+          _spectateSocket = this;
+          updateFocusNextBtn();
+        }
       }
       // Snap keyboard steering to 45° angles
-      const data = args[0];
       if (
         activeSnap45 &&
         _arrowsActive &&
