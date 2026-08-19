@@ -2894,8 +2894,197 @@
     };
   }
 
+  // ── Rejoin last game ───────────────────────────────────────────────
+  // The matchmake POST (to `?r=<region>&m=<mode>&...`) returns plain text
+  // "<serverAddr> <reservationKey> [<sessionId>]". The game's `vt()` opens the
+  // game WS to serverAddr and joins with reservationKey — but serverAddr and
+  // reservationKey live in the bundle's closure, unreachable from here. So we
+  // grab them where they cross a hookable boundary: the XHR response.
+  //
+  // Capture: record the raw response of every successful matchmake POST.
+  // Replay: when the user clicks "Rejoin", set `pendingRejoin`, then trigger
+  // the game's normal Play (`nitroclash.clickPlay()`). When the game issues its
+  // matchmake POST, we DON'T hit the network — we synthesize the *saved*
+  // response, so the game connects to the previous server with the previous
+  // key. Reusing the game's own connect path means no second socket and no
+  // engine changes: it's the Play button with different credentials.
+  const LAST_LOBBY_KEY = "ncskinner_last_lobby";
+  let pendingRejoin = false;
+  let rejoinTimer = null;
+
+  function isMatchmakePost(method, url) {
+    return (
+      typeof method === "string" &&
+      method.toUpperCase() === "POST" &&
+      typeof url === "string" &&
+      /(?:^|[?&])r=/.test(url) &&
+      /(?:^|[?&])m=/.test(url)
+    );
+  }
+
+  function saveLobby(url, responseText) {
+    try {
+      const region = (url.match(/[?&]r=([^&]*)/) || [])[1] || "";
+      const mode = (url.match(/[?&]m=([^&]*)/) || [])[1] || "";
+      setCookie(
+        LAST_LOBBY_KEY,
+        JSON.stringify({
+          resp: responseText,
+          region: decodeURIComponent(region),
+          mode,
+          ts: Date.now(),
+        }),
+      );
+    } catch (_) {}
+  }
+
+  function loadLobby() {
+    try {
+      const raw = getCookie(LAST_LOBBY_KEY);
+      if (!raw) return null;
+      const o = JSON.parse(raw);
+      if (!o || typeof o.resp !== "string" || !o.resp.trim()) return null;
+      return o;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Force `xhr` to look like a completed 200 carrying `respText`, without any
+  // network request, then drive the game's handler. readyState/status/
+  // responseText are read-only accessors on the prototype; own-property getters
+  // on the instance shadow them.
+  function fakeXhrResponse(xhr, respText) {
+    try {
+      Object.defineProperty(xhr, "readyState", {
+        configurable: true,
+        get: () => 4,
+      });
+      Object.defineProperty(xhr, "status", {
+        configurable: true,
+        get: () => 200,
+      });
+      Object.defineProperty(xhr, "responseText", {
+        configurable: true,
+        get: () => respText,
+      });
+      Object.defineProperty(xhr, "response", {
+        configurable: true,
+        get: () => respText,
+      });
+    } catch (_) {}
+    setTimeout(() => {
+      try {
+        if (typeof xhr.onreadystatechange === "function")
+          xhr.onreadystatechange(new Event("readystatechange"));
+      } catch (_) {}
+      try {
+        if (typeof xhr.onload === "function") xhr.onload(new Event("load"));
+      } catch (_) {}
+    }, 0);
+  }
+
+  function hookMatchmakeXHR() {
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this._ncMethod = method;
+      this._ncUrl = url;
+      return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function () {
+      const isMM = isMatchmakePost(this._ncMethod, this._ncUrl);
+      if (isMM && pendingRejoin) {
+        pendingRejoin = false;
+        if (rejoinTimer) {
+          clearTimeout(rejoinTimer);
+          rejoinTimer = null;
+        }
+        const saved = loadLobby();
+        if (saved) {
+          console.log("[nc-skinner] rejoin: replaying saved lobby", saved.resp);
+          fakeXhrResponse(this, saved.resp);
+          return; // never touches the network → no new key minted
+        }
+        // No saved lobby: fall through to a normal matchmake.
+      }
+      if (isMM) {
+        const url = this._ncUrl;
+        this.addEventListener("load", () => {
+          try {
+            if (
+              this.status === 200 &&
+              typeof this.responseText === "string" &&
+              this.responseText.indexOf("ERROR") === -1 &&
+              this.responseText.trim().split(" ").length >= 2
+            ) {
+              saveLobby(url, this.responseText);
+            }
+          } catch (_) {}
+        });
+      }
+      return origSend.apply(this, arguments);
+    };
+  }
+
+  function startRejoin() {
+    const saved = loadLobby();
+    if (!saved) return;
+    pendingRejoin = true;
+    // Safety: if no matchmake POST fires within 8s (e.g. an ad/promo gate
+    // interrupts Play), drop the flag so a later normal Play isn't hijacked.
+    if (rejoinTimer) clearTimeout(rejoinTimer);
+    rejoinTimer = setTimeout(() => {
+      pendingRejoin = false;
+      rejoinTimer = null;
+    }, 8000);
+    if (window.nitroclash && typeof window.nitroclash.clickPlay === "function") {
+      window.nitroclash.clickPlay();
+    } else {
+      document.getElementById("play-button")?.click();
+    }
+  }
+
+  function initRejoinButton() {
+    let btn = null;
+    function ensure() {
+      const play = document.getElementById("play-button");
+      if (!play || !play.parentNode) return;
+      if (!btn) {
+        btn = document.createElement("button");
+        btn.id = "ncskinner-rejoin-button";
+        btn.type = "button";
+        btn.textContent = "Rejoin last game";
+        btn.style.cssText =
+          "display:block;margin:8px auto 0;padding:8px 16px;font-size:14px;" +
+          "cursor:pointer;border-radius:6px;border:2px solid #888;" +
+          "background:#2b2b2b;color:#fff;";
+        btn.addEventListener("click", (e) => {
+          e.preventDefault();
+          startRejoin();
+        });
+        play.parentNode.insertBefore(btn, play.nextSibling);
+      }
+      // Enable only when a saved lobby exists and the homepage is showing.
+      const hp = document.getElementById("homepage");
+      const onMenu =
+        hp && hp.style.display !== "none" && hp.offsetParent !== null;
+      const saved = loadLobby();
+      btn.style.display = onMenu ? "block" : "none";
+      btn.disabled = !saved;
+      btn.style.opacity = saved ? "1" : "0.5";
+      btn.title = saved
+        ? "Reconnect using your last lobby's credentials"
+        : "No previous game recorded yet";
+    }
+    ensure();
+    setInterval(ensure, 500);
+  }
+
   // ── Bootstrap ──────────────────────────────────────────────────────
 
+  hookMatchmakeXHR();
+  initRejoinButton();
   hookWebSocketForSounds();
   hookPIXI();
   applySkinSources();
